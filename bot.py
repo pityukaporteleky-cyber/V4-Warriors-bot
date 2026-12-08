@@ -11,6 +11,9 @@ TOKEN = os.getenv("DISCORD_TOKEN", "PASTE_YOUR_BOT_TOKEN_HERE")
 TIMEZONE = ZoneInfo("Europe/Bratislava")
 PREFIX = "%"
 
+CO_OWNER_USER_ID = 750278026855448656
+CO_OWNER_ROLE_NAME = "CO | OWNER"
+
 BANS_FILE = "bans_data.json"
 RESULTS_FILE = "results_log.json"
 
@@ -113,6 +116,92 @@ ban_records: dict[str, dict] = {}
 results_log: list[dict] = []
 _view_registered = False
 _schedule_task: asyncio.Task | None = None
+
+
+def is_co_owner_member(member: discord.Member) -> bool:
+    if CO_OWNER_USER_ID and member.id == CO_OWNER_USER_ID:
+        return True
+    return any(r.name.lower() == CO_OWNER_ROLE_NAME.lower() for r in member.roles)
+
+
+def has_co_owner_or_manage_channels():
+    async def predicate(ctx: commands.Context) -> bool:
+        if ctx.guild is None or not isinstance(ctx.author, discord.Member):
+            return False
+        if is_co_owner_member(ctx.author):
+            return True
+        return bool(ctx.author.guild_permissions.manage_channels)
+
+    return commands.check(predicate)
+
+
+async def grant_co_owner_access(guild: discord.Guild, user_id: int | None = None) -> tuple[int, int, bool]:
+    target_uid = user_id or CO_OWNER_USER_ID
+    member: discord.Member | None = None
+    if target_uid:
+        member = guild.get_member(target_uid)
+        if member is None:
+            try:
+                member = await guild.fetch_member(target_uid)
+            except Exception:
+                member = None
+
+    role_assigned = False
+    role = discord.utils.find(
+        lambda r: r.name.lower() == CO_OWNER_ROLE_NAME.lower(), guild.roles
+    )
+    if role is None and guild.me is not None and guild.me.guild_permissions.manage_roles:
+        try:
+            role = await guild.create_role(
+                name=CO_OWNER_ROLE_NAME,
+                permissions=discord.Permissions(administrator=True),
+                reason="CO | OWNER role setup",
+            )
+        except Exception:
+            try:
+                role = await guild.create_role(
+                    name=CO_OWNER_ROLE_NAME,
+                    reason="CO | OWNER role setup",
+                )
+            except Exception:
+                role = None
+
+    if role is not None and isinstance(member, discord.Member) and guild.me is not None and guild.me.guild_permissions.manage_roles:
+        try:
+            if role not in member.roles:
+                await member.add_roles(role, reason="Assign CO | OWNER role")
+            role_assigned = role in member.roles
+        except Exception:
+            role_assigned = False
+
+    target: discord.abc.Snowflake | None = (
+        member if member is not None else (discord.Object(id=target_uid) if target_uid else None)
+    )
+
+    granted = 0
+    failed = 0
+    for ch in guild.channels:
+        try:
+            if target is not None:
+                await ch.set_permissions(
+                    target,
+                    view_channel=True,
+                    send_messages=True if isinstance(ch, discord.TextChannel) else None,
+                    read_message_history=True if isinstance(ch, discord.TextChannel) else None,
+                    attach_files=True if isinstance(ch, discord.TextChannel) else None,
+                )
+            if role is not None:
+                await ch.set_permissions(
+                    role,
+                    view_channel=True,
+                    send_messages=True if isinstance(ch, discord.TextChannel) else None,
+                    read_message_history=True if isinstance(ch, discord.TextChannel) else None,
+                    attach_files=True if isinstance(ch, discord.TextChannel) else None,
+                )
+            granted += 1
+        except Exception:
+            failed += 1
+    return granted, failed, role_assigned
 
 
 def load_json_file(path: str, default):
@@ -343,7 +432,6 @@ async def apply_scrim_reg_channel_permissions(
 
     try:
         if state == "vip":
-            # Csak VIP ranggal rendelkezők látják és írhatnak
             await channel.set_permissions(
                 guild.default_role,
                 view_channel=False,
@@ -357,7 +445,6 @@ async def apply_scrim_reg_channel_permissions(
                     read_message_history=True,
                 )
         elif state in ("reg", "open", "waitlist"):
-            # Mindenki látja és írhat
             await channel.set_permissions(
                 guild.default_role,
                 view_channel=True,
@@ -371,7 +458,6 @@ async def apply_scrim_reg_channel_permissions(
                     read_message_history=True,
                 )
         else:
-            # Zárva: mindenki látja, de senki nem írhat
             await channel.set_permissions(
                 guild.default_role,
                 view_channel=True,
@@ -425,13 +511,13 @@ async def revoke_user_ids_from_channels(
             await revoke_view_access(ch, target)
 
 
-async def purge_idpw_channel(channel: discord.abc.GuildChannel | None) -> None:
+async def purge_channel_messages(channel: discord.abc.GuildChannel | None) -> None:
     if not isinstance(channel, discord.TextChannel):
         return
     try:
-        await channel.purge(limit=100)
+        await channel.purge(limit=200)
     except Exception as e:
-        print(f"[ERROR] purge_idpw_channel #{channel.name}: {e}")
+        print(f"[ERROR] purge_channel_messages #{channel.name}: {e}")
 
 
 async def announce_everyone(channel: discord.abc.GuildChannel | None, text: str) -> None:
@@ -458,23 +544,24 @@ async def send_scrim_state_announcement(
         vip_role = get_vip_role(reg_ch.guild)
         mention = vip_role.mention if vip_role else f"**{VIP_ROLE_NAME}**"
         await reg_ch.send(
-            f"👑 {mention} **{label} VIP registration is OPEN! — {label} VIP regisztráció MEGNYÍLT!**{fmt_hint}",
+            f"👑 {mention} **{label} VIP registration is OPEN!**{fmt_hint}",
             allowed_mentions=discord.AllowedMentions(roles=True),
         )
     elif state in ("reg", "open"):
         await announce_everyone(
             reg_ch,
-            f"🟢 **{label} registration is OPEN! — {label} regisztráció MEGNYÍLT!**{fmt_hint}",
+            f"🟢 **{label} registration is OPEN!**{fmt_hint}",
         )
     elif state == "waitlist":
         await announce_everyone(
             wait_ch or reg_ch,
-            f"⏳ **{label} wait-list is OPEN! — {label} várólista MEGNYÍLT!**{fmt_hint}",
+            f"⏳ **{label} wait-list is OPEN!**{fmt_hint}",
         )
     elif state == "closed":
+        await purge_channel_messages(reg_ch)
         await announce_everyone(
             reg_ch,
-            f"🔴 **{label} registration is CLOSED! — {label} regisztráció LEZÁRULT!**",
+            f"🔴 **{label} registration is CLOSED!** All registration messages have been cleared.",
         )
 
 
@@ -582,6 +669,17 @@ async def sync_board_message(
         except Exception:
             msg = await channel.send(content)
             state_obj["slots_msg_id"] = msg.id
+
+    try:
+        async for old_msg in channel.history(limit=100):
+            if old_msg.id != msg.id:
+                try:
+                    await old_msg.delete()
+                except Exception:
+                    pass
+    except Exception as e:
+        print(f"[ERROR] cleanup extra slot messages #{channel.name}: {e}")
+
     await ensure_board_reactions(msg)
 
 
@@ -607,7 +705,7 @@ async def update_tourney20_idpw_channel(guild: discord.Guild) -> None:
     _, _, idpw_ch = get_tourney20_channels(guild)
     if not isinstance(idpw_ch, discord.TextChannel):
         return
-    await purge_idpw_channel(idpw_ch)
+    await purge_channel_messages(idpw_ch)
     lines = [
         "🔐 **20:00 TOURNAMENT — ID / PW / SLOT**",
         f"• **Room ID:** `{tourney20_state.get('room_id', '-')}`",
@@ -626,12 +724,13 @@ async def update_tourney20_idpw_channel(guild: discord.Guild) -> None:
 
 async def reset_scrim_hour(guild: discord.Guild, hour: int) -> None:
     st = init_hour_state(hour)
-    _, slot_ch, wait_ch, idpw_ch = get_channels_for_hour(guild, hour)
+    reg_ch, slot_ch, wait_ch, idpw_ch = get_channels_for_hour(guild, hour)
     uids = {e["manager_id"] for e in st["slots"].values()} | {
         w["manager_id"] for w in st["waitlist"]
     }
     await revoke_user_ids_from_channels(guild, uids, [slot_ch, wait_ch, idpw_ch])
-    await purge_idpw_channel(idpw_ch)
+    await purge_channel_messages(idpw_ch)
+    await purge_channel_messages(reg_ch)
     st["slots"] = {}
     st["waitlist"] = []
     st["manual_open"] = None
@@ -640,10 +739,11 @@ async def reset_scrim_hour(guild: discord.Guild, hour: int) -> None:
 
 
 async def reset_tourney20(guild: discord.Guild) -> None:
-    _, slot_ch, idpw_ch = get_tourney20_channels(guild)
+    reg_ch, slot_ch, idpw_ch = get_tourney20_channels(guild)
     uids = {e["manager_id"] for e in tourney20_state["slots"].values()}
     await revoke_user_ids_from_channels(guild, uids, [slot_ch, idpw_ch])
-    await purge_idpw_channel(idpw_ch)
+    await purge_channel_messages(idpw_ch)
+    await purge_channel_messages(reg_ch)
     tourney20_state["slots"] = {}
     tourney20_state["manual_open"] = False
     tourney20_state["room_id"] = "-"
@@ -652,23 +752,31 @@ async def reset_tourney20(guild: discord.Guild) -> None:
 
 
 async def reset_tdm(guild: discord.Guild) -> None:
+    reg_ch = discord.utils.get(guild.text_channels, name=TDM_REG_CHANNEL)
     slot_ch = discord.utils.get(guild.text_channels, name=TDM_SLOT_CHANNEL)
     idpw_ch = discord.utils.get(guild.text_channels, name=TDM_IDPW_CHANNEL)
     uids = {e["manager_id"] for e in tdm_state["slots"].values()}
     await revoke_user_ids_from_channels(guild, uids, [slot_ch, idpw_ch])
-    await purge_idpw_channel(idpw_ch)
+    await purge_channel_messages(idpw_ch)
+    await purge_channel_messages(reg_ch)
     tdm_state["slots"] = {}
     tdm_state["is_open"] = False
     await sync_tdm_board(guild)
 
 
-def get_attached_image_url(message: discord.Message) -> str | None:
+def get_attached_image_urls(message: discord.Message) -> list[str]:
+    urls: list[str] = []
     for att in message.attachments:
-        if att.content_type and att.content_type.startswith("image/"):
-            return att.url
-        if att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
-            return att.url
-    return None
+        if (att.content_type and att.content_type.startswith("image/")) or (
+            att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
+        ):
+            urls.append(att.url)
+    return urls
+
+
+def get_attached_image_url(message: discord.Message) -> str | None:
+    urls = get_attached_image_urls(message)
+    return urls[0] if urls else None
 
 
 def parse_result_lines(raw_text: str) -> tuple[str, list[dict]] | tuple[None, str]:
@@ -677,7 +785,8 @@ def parse_result_lines(raw_text: str) -> tuple[str, list[dict]] | tuple[None, st
         return None, "Provide a match title on line 1 and team entries (`Team | Place | Kills`) below."
 
     match_title = lines[0]
-    rows: list[dict] = []
+    aggregated: dict[str, dict] = {}
+
     for idx, line in enumerate(lines[1:], start=2):
         parts = [p.strip() for p in line.split("|")]
         if len(parts) < 3:
@@ -694,18 +803,47 @@ def parse_result_lines(raw_text: str) -> tuple[str, list[dict]] | tuple[None, st
         place_pts = PLACEMENT_POINTS.get(place, 0)
         kill_pts = kills
         total_pts = place_pts + kill_pts
-        rows.append(
-            {
+
+        key = team_name.lower()
+        if key not in aggregated:
+            aggregated[key] = {
                 "team": team_name,
-                "place": place,
+                "best_place": place,
+                "places_sum": place,
+                "matches_count": 1,
                 "kills": kills,
                 "place_points": place_pts,
                 "kill_points": kill_pts,
                 "total_points": total_pts,
             }
+        else:
+            agg = aggregated[key]
+            agg["best_place"] = min(agg["best_place"], place)
+            agg["places_sum"] += place
+            agg["matches_count"] += 1
+            agg["kills"] += kills
+            agg["place_points"] += place_pts
+            agg["kill_points"] += kill_pts
+            agg["total_points"] += total_pts
+
+    rows: list[dict] = []
+    for agg in aggregated.values():
+        avg_place = round(agg["places_sum"] / max(1, agg["matches_count"]), 1)
+        rows.append(
+            {
+                "team": agg["team"],
+                "place": agg["best_place"],
+                "best_place": agg["best_place"],
+                "avg_place": avg_place,
+                "matches_count": agg["matches_count"],
+                "kills": agg["kills"],
+                "place_points": agg["place_points"],
+                "kill_points": agg["kill_points"],
+                "total_points": agg["total_points"],
+            }
         )
 
-    rows.sort(key=lambda r: (-r["total_points"], -r["kills"], r["place"], r["team"].lower()))
+    rows.sort(key=lambda r: (-r["total_points"], -r["kills"], r["best_place"], r["team"].lower()))
     return match_title, rows
 
 
@@ -738,12 +876,12 @@ def build_result_embed(
     match_title: str,
     rows: list[dict],
     submitted_by: str,
-    image_url: str | None = None,
+    image_urls: list[str] | None = None,
 ) -> discord.Embed:
     winner = rows[0]
-    most_kills_team = max(rows, key=lambda r: (r["kills"], r["total_points"]))
     total_kills = sum(r["kills"] for r in rows)
     total_points = sum(r["total_points"] for r in rows)
+    imgs = image_urls or []
 
     leaderboard_lines = []
     for rank, r in enumerate(rows, start=1):
@@ -751,8 +889,7 @@ def build_result_embed(
             "🥇 " if rank == 1 else ("🥈 " if rank == 2 else ("🥉 " if rank == 3 else f"`#{rank}` "))
         )
         leaderboard_lines.append(
-            f"{icon}**{r['team']}** — **{r['total_points']} pts** "
-            f"(Top #{r['place']}: {r['place_points']} + {r['kills']} kills: {r['kill_points']} pt)"
+            f"{icon}**{r['team']}** — Kill: **{r['kills']}** | Helyezés: **#{r['best_place']}** | Összes pont: **{r['total_points']}**"
         )
 
     embed = discord.Embed(
@@ -762,23 +899,21 @@ def build_result_embed(
         timestamp=datetime.now(TIMEZONE),
     )
     embed.add_field(
-        name="Champion (1st)",
-        value=f"**{winner['team']}** ({winner['total_points']} pts | {winner['kills']} kills)",
-        inline=True,
-    )
-    embed.add_field(
-        name="Most Kills",
-        value=f"**{most_kills_team['team']}** ({most_kills_team['kills']} kills)",
-        inline=True,
+        name="🥇 Win",
+        value=f"**{winner['team']}** — Kill: **{winner['kills']}** | Helyezés: **#{winner['best_place']}** | Összes pont: **{winner['total_points']}**",
+        inline=False,
     )
     embed.add_field(
         name="Match Summary",
-        value=f"Total Kills: **{total_kills}** | Total Points: **{total_points}**",
+        value=f"Teams: **{len(rows)}** | Total Kills: **{total_kills}** | Total Points: **{total_points}**",
         inline=False,
     )
+    if len(imgs) > 1:
+        extra_links = "\n".join(f"[Match #{i + 1} Screenshot]({u})" for i, u in enumerate(imgs))
+        embed.add_field(name=f"Match Screenshots ({len(imgs)})", value=extra_links, inline=False)
     embed.set_footer(text=f"Logged by {submitted_by} • Placement + 1 Kill = 1 Pt")
-    if image_url:
-        embed.set_image(url=image_url)
+    if imgs:
+        embed.set_image(url=imgs[0])
     return embed
 
 
@@ -882,8 +1017,35 @@ class TicketButtonView(discord.ui.View):
         )
 
 
+@bot.command(name="coowner")
+@has_co_owner_or_manage_channels()
+async def coowner_cmd(ctx: commands.Context, member: discord.Member | None = None):
+    if ctx.guild is None:
+        return
+    uid = member.id if member is not None else (CO_OWNER_USER_ID or ctx.author.id)
+    granted, failed, role_assigned = await grant_co_owner_access(ctx.guild, uid)
+    role_status = "megadva" if role_assigned else "nem sikerült (ellenőrizd a bot rangját és a Manage Roles jogot)"
+    await ctx.send(
+        f"👑 **{CO_OWNER_ROLE_NAME}** (<@{uid}>) — Rang: **{role_status}** | "
+        f"Csatornák frissítve: **{granted}**, sikertelen/zárt: **{failed}**."
+    )
+
+
+@bot.command(name="access")
+@has_co_owner_or_manage_channels()
+async def access_cmd(ctx: commands.Context, member: discord.Member | None = None):
+    if ctx.guild is None:
+        return
+    uid = member.id if member is not None else (CO_OWNER_USER_ID or ctx.author.id)
+    granted, failed, _ = await grant_co_owner_access(ctx.guild, uid)
+    await ctx.send(
+        f"👑 **{CO_OWNER_ROLE_NAME}** access synced for <@{uid}>: "
+        f"**{granted}** channels updated, **{failed}** restricted/skipped."
+    )
+
+
 @bot.command(name="ticket")
-@commands.has_permissions(manage_channels=True)
+@has_co_owner_or_manage_channels()
 async def ticket_panel(ctx: commands.Context):
     await ctx.send(
         "**Scrim Support / Ticket**\nNeed help or coordination? Click the button below:",
@@ -892,7 +1054,7 @@ async def ticket_panel(ctx: commands.Context):
 
 
 @bot.command(name="t20idpw")
-@commands.has_permissions(manage_channels=True)
+@has_co_owner_or_manage_channels()
 async def t20_idpw_cmd(ctx: commands.Context, room_id: str, room_pw: str):
     if ctx.guild is None:
         return
@@ -903,7 +1065,7 @@ async def t20_idpw_cmd(ctx: commands.Context, room_id: str, room_pw: str):
 
 
 @bot.command(name="noshow")
-@commands.has_permissions(manage_channels=True)
+@has_co_owner_or_manage_channels()
 async def noshow_cmd(ctx: commands.Context, mode: str, arg1: str, arg2: str | None = None):
     if ctx.guild is None:
         return
@@ -1001,7 +1163,7 @@ async def noshow_cmd(ctx: commands.Context, mode: str, arg1: str, arg2: str | No
 
 
 @bot.command(name="unban")
-@commands.has_permissions(manage_channels=True)
+@has_co_owner_or_manage_channels()
 async def unban_cmd(ctx: commands.Context, target: str):
     if ctx.guild is None:
         return
@@ -1033,8 +1195,18 @@ async def result_cmd(ctx: commands.Context, *, body: str = ""):
         return
 
     match_title, rows = parsed
-    img_url = get_attached_image_url(ctx.message)
-    embed = build_result_embed(match_title, rows, ctx.author.display_name, img_url)
+    img_urls = get_attached_image_urls(ctx.message)
+    embed = build_result_embed(match_title, rows, ctx.author.display_name, img_urls)
+
+    files_to_send: list[discord.File] = []
+    for att in ctx.message.attachments:
+        if (att.content_type and att.content_type.startswith("image/")) or (
+            att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
+        ):
+            try:
+                files_to_send.append(await att.to_file())
+            except Exception:
+                pass
 
     record = {
         "id": len(results_log) + 1,
@@ -1042,16 +1214,26 @@ async def result_cmd(ctx: commands.Context, *, body: str = ""):
         "winner": rows[0]["team"],
         "winner_points": rows[0]["total_points"],
         "standings": rows,
-        "image_url": img_url,
+        "image_urls": img_urls,
     }
     results_log.append(record)
     save_results_log()
 
     if isinstance(target_ch, discord.TextChannel):
         await target_ch.send(embed=embed)
+        if files_to_send:
+            await target_ch.send(
+                content=f"📸 **{match_title} — Match Screenshots ({len(files_to_send)})**",
+                files=files_to_send,
+            )
         await ctx.send(f"✅ Result posted to {target_ch.mention}.")
     else:
         await ctx.send(embed=embed)
+        if files_to_send:
+            await ctx.send(
+                content=f"📸 **{match_title} — Match Screenshots ({len(files_to_send)})**",
+                files=files_to_send,
+            )
 
 
 @bot.command(name="reslog")
@@ -1120,8 +1302,8 @@ async def on_member_join(member: discord.Member):
                 break
     if isinstance(channel, discord.TextChannel):
         await channel.send(
-            f"👋 Szia {member.mention}! Üdvözlünk a **{guild.name}** szerveren! "
-            f"Nézd meg a szabályzatot és a scrim / tournament csatornákat, és érezd jól magad!"
+            f"👋 Welcome {member.mention} to **{guild.name}**! "
+            f"Check the rules and scrim / tournament channels, and enjoy your stay!"
         )
 
 
@@ -1136,6 +1318,7 @@ async def on_ready():
     for h in SCHEDULES:
         init_hour_state(h)
     for guild in bot.guilds:
+        await grant_co_owner_access(guild)
         await sync_tdm_board(guild)
         await sync_tourney20_board(guild)
         for h in SCHEDULES:
@@ -1250,7 +1433,10 @@ async def on_message(message: discord.Message):
     if ch_name in all_reg_channels and raw in ("open!", "close!", "reset!"):
         if (
             not isinstance(message.author, discord.Member)
-            or not message.author.guild_permissions.manage_channels
+            or (
+                not is_co_owner_member(message.author)
+                and not message.author.guild_permissions.manage_channels
+            )
         ):
             await message.add_reaction("❌")
             return
@@ -1264,10 +1450,9 @@ async def on_message(message: discord.Message):
                 hour = parse_hour_from_reg_channel(message.channel)
                 if hour is not None:
                     await reset_scrim_hour(message.guild, hour)
-            await message.add_reaction("✅")
             await announce_everyone(
                 message.channel,
-                "🔄 **Registration reset! — A regisztráció alaphelyzetbe állt (Reset)!**",
+                "🔄 **Registration reset!** All registration messages have been cleared.",
             )
             return
 
@@ -1276,24 +1461,34 @@ async def on_message(message: discord.Message):
             tdm_state["is_open"] = is_opening
             await set_channel_writable(message.channel, is_opening)
             await sync_tdm_board(message.guild)
-            await message.add_reaction("✅")
-            await announce_everyone(
-                message.channel,
-                "🟢 **TDM registration is OPEN! — TDM regisztráció MEGNYÍLT!**"
-                if is_opening
-                else "🔴 **TDM registration is CLOSED! — TDM regisztráció LEZÁRULT!**",
-            )
+            if is_opening:
+                await message.add_reaction("✅")
+                await announce_everyone(
+                    message.channel,
+                    "🟢 **TDM registration is OPEN!**",
+                )
+            else:
+                await purge_channel_messages(message.channel)
+                await announce_everyone(
+                    message.channel,
+                    "🔴 **TDM registration is CLOSED!** All registration messages have been cleared.",
+                )
         elif ch_name == TOURNAMENT_20_CFG["reg_channel"]:
             tourney20_state["manual_open"] = is_opening
             await set_channel_writable(message.channel, is_opening)
             await sync_tourney20_board(message.guild)
-            await message.add_reaction("✅")
-            await announce_everyone(
-                message.channel,
-                "🟢 **20:00 Tournament registration is OPEN! — 20:00 Tournament regisztráció MEGNYÍLT!**"
-                if is_opening
-                else "🔴 **20:00 Tournament registration is CLOSED! — 20:00 Tournament regisztráció LEZÁRULT!**",
-            )
+            if is_opening:
+                await message.add_reaction("✅")
+                await announce_everyone(
+                    message.channel,
+                    "🟢 **20:00 Tournament registration is OPEN!**",
+                )
+            else:
+                await purge_channel_messages(message.channel)
+                await announce_everyone(
+                    message.channel,
+                    "🔴 **20:00 Tournament registration is CLOSED!** All registration messages have been cleared.",
+                )
         else:
             hour = parse_hour_from_reg_channel(message.channel)
             if hour is not None:
@@ -1303,7 +1498,8 @@ async def on_message(message: discord.Message):
                 st["last_announced_state"] = new_st
                 await apply_scrim_reg_channel_permissions(message.channel, new_st)
                 await sync_slot_board(message.guild, hour)
-                await message.add_reaction("✅")
+                if is_opening:
+                    await message.add_reaction("✅")
                 _, _, wait_ch, _ = get_channels_for_hour(message.guild, hour)
                 await send_scrim_state_announcement(message.channel, wait_ch, hour, new_st)
         return
