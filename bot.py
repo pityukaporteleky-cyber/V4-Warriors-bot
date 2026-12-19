@@ -6,8 +6,11 @@ from zoneinfo import ZoneInfo
 
 import discord
 from discord.ext import commands
+from google import genai
+from google.genai import types
 
 TOKEN = os.getenv("DISCORD_TOKEN", "PASTE_YOUR_BOT_TOKEN_HERE")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 TIMEZONE = ZoneInfo("Europe/Bratislava")
 PREFIX = "%"
 
@@ -19,6 +22,7 @@ RESULTS_FILE = "results_log.json"
 
 WELCOME_CHANNEL_NAME = "welcome"
 TEAM_LOGO_CHANNEL = "team-logo"
+RESULTS_INPUT_CHANNEL = "scrim-results"
 DEFAULT_RESULTS_CHANNEL = "16-result-eredmény"
 VIP_ROLE_NAME = "Vip_role"
 
@@ -98,6 +102,7 @@ intents.members = True
 intents.reactions = True
 
 bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
+gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 scrim_state: dict[int, dict] = {}
 tdm_state: dict = {
@@ -764,14 +769,18 @@ async def reset_tdm(guild: discord.Guild) -> None:
     await sync_tdm_board(guild)
 
 
-def get_attached_image_urls(message: discord.Message) -> list[str]:
-    urls: list[str] = []
+def get_attached_image_attachments(message: discord.Message) -> list[discord.Attachment]:
+    attachments: list[discord.Attachment] = []
     for att in message.attachments:
         if (att.content_type and att.content_type.startswith("image/")) or (
             att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
         ):
-            urls.append(att.url)
-    return urls
+            attachments.append(att)
+    return attachments
+
+
+def get_attached_image_urls(message: discord.Message) -> list[str]:
+    return [att.url for att in get_attached_image_attachments(message)]
 
 
 def get_attached_image_url(message: discord.Message) -> str | None:
@@ -779,35 +788,16 @@ def get_attached_image_url(message: discord.Message) -> str | None:
     return urls[0] if urls else None
 
 
-def parse_result_lines(raw_text: str) -> tuple[str, list[dict]] | tuple[None, str]:
-    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
-    if len(lines) < 2:
-        return None, "Provide a match title on line 1 and team entries (`Team | Place | Kills`) below."
-
-    match_title = lines[0]
+def build_standings_from_entries(entries: list[tuple[str, int, int]]) -> list[dict]:
     aggregated: dict[str, dict] = {}
-
-    for idx, line in enumerate(lines[1:], start=2):
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 3:
-            return None, f"Line {idx} invalid (`Team | Place | Kills`): `{line}`"
-        team_name = parts[0]
-        try:
-            place = int(parts[1])
-            kills = int(parts[2])
-        except ValueError:
-            return None, f"Line {idx} place/kills must be numbers: `{line}`"
-        if place < 1 or place > 40 or kills < 0:
-            return None, f"Line {idx} out of range (place 1-40, kills >= 0): `{line}`"
-
+    for team_name, place, kills in entries:
         place_pts = PLACEMENT_POINTS.get(place, 0)
         kill_pts = kills
         total_pts = place_pts + kill_pts
-
-        key = team_name.lower()
+        key = team_name.strip().lower()
         if key not in aggregated:
             aggregated[key] = {
-                "team": team_name,
+                "team": team_name.strip(),
                 "best_place": place,
                 "places_sum": place,
                 "matches_count": 1,
@@ -842,9 +832,128 @@ def parse_result_lines(raw_text: str) -> tuple[str, list[dict]] | tuple[None, st
                 "total_points": agg["total_points"],
             }
         )
-
     rows.sort(key=lambda r: (-r["total_points"], -r["kills"], r["best_place"], r["team"].lower()))
-    return match_title, rows
+    return rows
+
+
+def parse_result_lines(raw_text: str) -> tuple[str, list[dict]] | tuple[None, str]:
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None, "Provide a match title on line 1 and team entries (`Team | Place | Kills`) below."
+
+    match_title = lines[0]
+    entries: list[tuple[str, int, int]] = []
+
+    for idx, line in enumerate(lines[1:], start=2):
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 3:
+            return None, f"Line {idx} invalid (`Team | Place | Kills`): `{line}`"
+        team_name = parts[0]
+        try:
+            place = int(parts[1])
+            kills = int(parts[2])
+        except ValueError:
+            return None, f"Line {idx} place/kills must be numbers: `{line}`"
+        if place < 1 or place > 40 or kills < 0:
+            return None, f"Line {idx} out of range (place 1-40, kills >= 0): `{line}`"
+        entries.append((team_name, place, kills))
+
+    return match_title, build_standings_from_entries(entries)
+
+
+async def analyze_match_images_with_gemini(
+    attachments: list[discord.Attachment], hint_title: str = ""
+) -> tuple[str, list[dict]] | tuple[None, str]:
+    if gemini_client is None:
+        return None, "GEMINI_API_KEY is not configured in environment variables."
+
+    parts: list = []
+    for att in attachments:
+        data = await att.read()
+        mime = att.content_type or "image/png"
+        parts.append(types.Part.from_bytes(data=data, mime_type=mime))
+
+    prompt = (
+        "Read these end-of-match scoreboard screenshots carefully. "
+        "Return STRICT JSON only (no markdown fences) in this exact format:\n"
+        '{"match_title": "string", "teams": [{"team": "string", "place": 1, "kills": 0}]}\n'
+        "Rules:\n"
+        "- Extract every visible team, its placement (1-40), and its kills (>= 0).\n"
+        "- If a title is not visible, use 'Match Result'.\n"
+        f"- Optional title hint: {hint_title or 'none'}."
+    )
+    parts.append(prompt)
+
+    response = await asyncio.to_thread(
+        gemini_client.models.generate_content,
+        model="gemini-2.5-flash",
+        contents=parts,
+    )
+    raw = (response.text or "").strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`")
+        if raw.lower().startswith("json"):
+            raw = raw[4:].strip()
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, "Could not parse scoreboard JSON from the screenshot."
+
+    teams_raw = payload.get("teams")
+    if not isinstance(teams_raw, list) or not teams_raw:
+        return None, "No team standings found in the screenshot."
+
+    entries: list[tuple[str, int, int]] = []
+    for item in teams_raw:
+        if not isinstance(item, dict):
+            continue
+        team = str(item.get("team", "")).strip()
+        if not team:
+            continue
+        try:
+            place = int(item.get("place", 99))
+            kills = int(item.get("kills", 0))
+        except (TypeError, ValueError):
+            continue
+        if 1 <= place <= 40 and kills >= 0:
+            entries.append((team, place, kills))
+
+    if not entries:
+        return None, "Detected rows were invalid or unreadable."
+
+    match_title = (
+        hint_title.strip()
+        or str(payload.get("match_title", "")).strip()
+        or "Match Result"
+    )
+    return match_title, build_standings_from_entries(entries)
+
+
+def resolve_result_target_channel_from_text(
+    guild: discord.Guild, text: str
+) -> tuple[discord.TextChannel | None, str]:
+    low = text.strip().lower()
+    if "16" in low:
+        ch_name = SCHEDULES[16]["result_channel"]
+        title = "16:00 Scrim Result"
+    elif "23" in low:
+        ch_name = SCHEDULES[23]["result_channel"]
+        title = "23:00 Scrim Result"
+    elif "t20" in low or "tournament" in low:
+        ch_name = TOURNAMENT_20_CFG["result_channel"]
+        title = "20:00 Tournament Result"
+    elif "tdm" in low:
+        ch_name = TDM_RESULT_CHANNEL
+        title = "TDM Result"
+    elif "20" in low:
+        ch_name = SCHEDULES[20]["result_channel"]
+        title = "20:00 Scrim Result"
+    else:
+        return None, ""
+
+    ch = discord.utils.get(guild.text_channels, name=ch_name)
+    return (ch if isinstance(ch, discord.TextChannel) else None), title
 
 
 def resolve_result_target_channel(
@@ -889,7 +998,7 @@ def build_result_embed(
             "🥇 " if rank == 1 else ("🥈 " if rank == 2 else ("🥉 " if rank == 3 else f"`#{rank}` "))
         )
         leaderboard_lines.append(
-            f"{icon}**{r['team']}** — Kill: **{r['kills']}** | Helyezés: **#{r['best_place']}** | Összes pont: **{r['total_points']}**"
+            f"{icon}**{r['team']}** — Kills: **{r['kills']}** | Place: **#{r['best_place']}** | Points: **{r['total_points']}**"
         )
 
     embed = discord.Embed(
@@ -899,8 +1008,8 @@ def build_result_embed(
         timestamp=datetime.now(TIMEZONE),
     )
     embed.add_field(
-        name="🥇 Win",
-        value=f"**{winner['team']}** — Kill: **{winner['kills']}** | Helyezés: **#{winner['best_place']}** | Összes pont: **{winner['total_points']}**",
+        name="🥇 Winner",
+        value=f"**{winner['team']}** — Kills: **{winner['kills']}** | Place: **#{winner['best_place']}** | Points: **{winner['total_points']}**",
         inline=False,
     )
     embed.add_field(
@@ -1024,10 +1133,10 @@ async def coowner_cmd(ctx: commands.Context, member: discord.Member | None = Non
         return
     uid = member.id if member is not None else (CO_OWNER_USER_ID or ctx.author.id)
     granted, failed, role_assigned = await grant_co_owner_access(ctx.guild, uid)
-    role_status = "megadva" if role_assigned else "nem sikerült (ellenőrizd a bot rangját és a Manage Roles jogot)"
+    role_status = "granted" if role_assigned else "failed (check bot role and Manage Roles permission)"
     await ctx.send(
-        f"👑 **{CO_OWNER_ROLE_NAME}** (<@{uid}>) — Rang: **{role_status}** | "
-        f"Csatornák frissítve: **{granted}**, sikertelen/zárt: **{failed}**."
+        f"👑 **{CO_OWNER_ROLE_NAME}** (<@{uid}>) — Role: **{role_status}** | "
+        f"Channels updated: **{granted}**, skipped/restricted: **{failed}**."
     )
 
 
@@ -1663,6 +1772,47 @@ async def on_message(message: discord.Message):
             f"⏳ {hour:02d}:00 Scrim **Wait-list** — **{team_name}** [{team_tag}] | {manager.mention}"
         )
         return
+
+    if ch_name == RESULTS_INPUT_CHANNEL and not message.content.strip().startswith(PREFIX):
+        attachments = get_attached_image_attachments(message)
+        if attachments:
+            target_ch, default_title = resolve_result_target_channel_from_text(
+                message.guild, message.content
+            )
+            if target_ch is None:
+                await message.reply(
+                    "❌ Please include `16:00 scrim`, `20:00 scrim`, `23:00 scrim`, `t20`, or `tdm` with your screenshot."
+                )
+                return
+
+            status_msg = await message.reply("⏳ Scanning match screenshot...")
+            hint_title = message.content.strip() or default_title
+            match_title, rows_or_err = await analyze_match_images_with_gemini(
+                attachments, hint_title
+            )
+            if match_title is None:
+                await status_msg.edit(content=f"❌ {rows_or_err}")
+                return
+
+            img_urls = [att.url for att in attachments]
+            embed = build_result_embed(
+                match_title, rows_or_err, message.author.display_name, img_urls
+            )
+            results_log.append(
+                {
+                    "id": len(results_log) + 1,
+                    "match_title": match_title,
+                    "winner": rows_or_err[0]["team"],
+                    "winner_points": rows_or_err[0]["total_points"],
+                    "standings": rows_or_err,
+                    "image_urls": img_urls,
+                }
+            )
+            save_results_log()
+
+            await target_ch.send(embed=embed)
+            await status_msg.edit(content=f"✅ Result posted to {target_ch.mention}!")
+            return
 
     await bot.process_commands(message)
 
